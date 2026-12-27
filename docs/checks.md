@@ -22,7 +22,10 @@ go vet -vettool="$(command -v go-contracts)" -lifecycle=internal/app ./...
 The checker resolves `internal/...` relative to each analyzed package's
 module. For module `example.com/product`, this selects exactly
 `example.com/product/internal/app`. You can also supply a full import path.
-The flag adds one package alongside the public `go-app` path. Local copies
+The flag adds one package alongside the public `go-app` path. Use an exact
+path, such as `internal/app`. Patterns such as `internal/app/...` and
+relative paths such as `./internal/app` are invalid. A valid path that
+matches no imports produces no local findings. Local copies
 must retain the `WithOnStart`, `Get` or `MustGet` names for the corresponding
 checks. Import aliases are fine.
 
@@ -84,8 +87,10 @@ func registerGreeting(mux *http.ServeMux) app.ComponentOption {
 ### Analysis limits
 
 APP001 examines direct `WithOnStart` registrations within one package. It
-follows simple aliases and standard context constructors that propagate
-cancellation. Indirect callbacks, fields and reassigned variables can hide
+recognizes explicit type arguments and callback conversions. It follows
+simple aliases and standard context constructors that propagate cancellation,
+including `ctx, cancel := context.WithCancel(ctx)`. Indirect callbacks,
+fields and other reassignments can hide
 violations. APP002 checks direct registry calls in functions matching
 `net/http` and Echo v4 handler signatures, even if no route uses them.
 Neither check follows calls through arbitrary helper functions.

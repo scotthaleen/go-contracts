@@ -10,7 +10,7 @@ Install with Go 1.26.4 or later:
 
 ```sh
 go install \
-  github.com/scotthaleen/go-contracts@v0.1.0
+  github.com/scotthaleen/go-contracts@v0.1.1
 ```
 
 With `go-contracts` on your `PATH`, run the standard checks and the application checks from your Go module:

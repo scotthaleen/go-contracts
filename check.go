@@ -5,9 +5,9 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
-	"path"
 	"strings"
 
+	"golang.org/x/mod/module"
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/types/typeutil"
 )
@@ -21,21 +21,23 @@ func newAnalyzer() *analysis.Analyzer {
 		Name: "contracts",
 		Doc:  "check go-app startup context use and HTTP handler dependencies",
 	}
-	extra := a.Flags.String("lifecycle", "", "additional lifecycle import path (internal/... is relative to the current module)")
+	var extra string
+	a.Flags.Func("lifecycle", "additional lifecycle import path (internal/... is relative to the current module)", func(p string) error {
+		if module.CheckImportPath(p) != nil || strings.Contains(p, "...") {
+			return fmt.Errorf("invalid lifecycle import path %q", p)
+		}
+		extra = p
+		return nil
+	})
 	startup := a.Flags.Bool("app001", true, "check startup context use in goroutines")
 	handlers := a.Flags.Bool("app002", true, "check HTTP handler registry lookups")
 	a.Run = func(pass *analysis.Pass) (any, error) {
-		p := *extra
-		if p != "" {
-			if path.Clean(p) != p || strings.HasPrefix(p, "/") || strings.HasPrefix(p, ".") || strings.ContainsAny(p, " ,\\\t\n") {
-				return nil, fmt.Errorf("invalid lifecycle import path %q", p)
+		p := extra
+		if strings.HasPrefix(p, "internal/") {
+			if pass.Module == nil || pass.Module.Path == "" {
+				return nil, fmt.Errorf("cannot resolve %q without module metadata; specify the full lifecycle import path", p)
 			}
-			if strings.HasPrefix(p, "internal/") {
-				if pass.Module == nil || pass.Module.Path == "" {
-					return nil, fmt.Errorf("cannot resolve %q without module metadata; specify the full lifecycle import path", p)
-				}
-				p = pass.Module.Path + "/" + p
-			}
+			p = pass.Module.Path + "/" + p
 		}
 		return run(pass, p, *startup, *handlers)
 	}
@@ -77,7 +79,7 @@ func run(pass *analysis.Pass, extra string, startup, handlers bool) (any, error)
 				}
 			case *ast.CallExpr:
 				if startup && appCall(info, x, extra) == "WithOnStart" && len(x.Args) == 1 {
-					callbacks = append(callbacks, ast.Unparen(x.Args[0]))
+					callbacks = append(callbacks, callback(info, x.Args[0]))
 				}
 			}
 			return true
@@ -105,6 +107,30 @@ func run(pass *analysis.Pass, extra string, startup, handlers bool) (any, error)
 		}
 	}
 	return nil, nil
+}
+
+// Peel function conversions and explicit type arguments. A factory call
+// returning a callback is not a conversion, and indexing a slice of
+// callbacks does not identify the registered function.
+func callback(info *types.Info, expr ast.Expr) ast.Expr {
+	for {
+		switch x := ast.Unparen(expr).(type) {
+		case *ast.CallExpr:
+			if !info.Types[x.Fun].IsType() || len(x.Args) != 1 {
+				return x
+			}
+			expr = x.Args[0]
+		case *ast.IndexExpr:
+			if !info.Types[x.Index].IsType() {
+				return x
+			}
+			expr = x.X
+		case *ast.IndexListExpr:
+			expr = x.X
+		default:
+			return x
+		}
+	}
 }
 
 func named(t types.Type, path, name string) bool {
@@ -151,6 +177,10 @@ func source(info *types.Info, expr ast.Expr) *ast.Ident {
 		case *ast.Ident:
 			return x
 		case *ast.CallExpr:
+			if info.Types[x.Fun].IsType() && len(x.Args) == 1 && named(info.TypeOf(x), "context", "Context") {
+				expr = x.Args[0]
+				continue
+			}
 			fn := typeutil.StaticCallee(info, x)
 			if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != "context" || len(x.Args) == 0 {
 				return nil
@@ -169,8 +199,8 @@ func source(info *types.Info, expr ast.Expr) *ast.Ident {
 	return nil
 }
 
-// Track simple local aliases by object identity. Drop reassigned variables
-// rather than speculate about which value reaches a goroutine.
+// Track simple local aliases by object identity. A reassignment remains
+// traceable only when it preserves the same source of cancellation.
 func checkStartup(pass *analysis.Pass, body *ast.BlockStmt, param *types.Var) {
 	info := pass.TypesInfo
 	parent := make(map[types.Object]types.Object)
@@ -181,11 +211,14 @@ func checkStartup(pass *analysis.Pass, body *ast.BlockStmt, param *types.Var) {
 		if !ok || id.Name == "_" {
 			return
 		}
-		if info.Defs[id] == nil {
-			changed[info.Uses[id]] = true
+		src := source(info, rhs)
+		if obj := info.Uses[id]; obj != nil {
+			if src == nil || info.Uses[src] != obj {
+				changed[obj] = true
+			}
 			return
 		}
-		if src := source(info, rhs); src != nil {
+		if src != nil {
 			parent[info.Defs[id]] = info.Uses[src]
 		}
 	}
@@ -218,6 +251,8 @@ func checkStartup(pass *analysis.Pass, body *ast.BlockStmt, param *types.Var) {
 		}
 		return false
 	}
+	// A nested go statement may be both a closure capture and an argument.
+	reported := make(map[*ast.Ident]bool)
 	for _, launch := range launches {
 		var hit *ast.Ident
 		// Arguments like app.MustGet[app.RuntimeContext](ctx) are
@@ -236,7 +271,8 @@ func checkStartup(pass *analysis.Pass, body *ast.BlockStmt, param *types.Var) {
 				return hit == nil
 			})
 		}
-		if hit != nil {
+		if hit != nil && !reported[hit] {
+			reported[hit] = true
 			pass.Reportf(hit.Pos(), "APP001: goroutine uses startup context %s; join it before startup returns or use app.RuntimeContext for runtime work", hit.Name)
 		}
 	}
