@@ -1,0 +1,20 @@
+version: "3"
+tasks:
+  fmt:
+    cmds:
+      - go run mvdan.cc/gofumpt@v0.10.0 -w main.go check.go check_test.go testdata
+  test:
+    cmds:
+      - go test ./...
+  vet:
+    cmds:
+      - go vet ./...
+  build:
+    cmds:
+      - go build -o go-contracts .
+  check:
+    cmds:
+      - task: fmt
+      - task: test
+      - task: vet
+      - task: build
